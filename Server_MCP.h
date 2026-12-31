@@ -1,5 +1,5 @@
 // ============================================================================
-// Server_MCP.h - version 1.5.0
+// Server_MCP.h - version 1.6.0
 // Bibliotheque C++ MCP pour ESP8266/ESP32 — Port configurable
 // ============================================================================
 
@@ -8,7 +8,7 @@
 
 
 // Version de la librairie (source UNIQUE — agrégée par liste_lib.h)
-#define __SERVER_MCP_H_VERSION__ "1.5.1"
+#define __SERVER_MCP_H_VERSION__ "1.6.0"
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <vector>
@@ -64,6 +64,51 @@ public:
   }
   void flushBuf() { if (_len && _srv) { _srv->sendContent(_buf, _len); _len = 0; } }
 private:
+  SERVER_MCP_WEBSERVER* _srv;
+  char   _buf[256];
+  size_t _len = 0;
+};
+
+// ────────────────────────────────────────────────────────────────────────────
+// Sortie MCP « handler streaming » (v1.6.0) : le handler écrit son texte
+// directement dans ce Print ; la librairie l'ÉCHAPPE en JSON et l'envoie par
+// petits blocs — aucun String intermédiaire (mémoire O(1)). Équivalent streamé
+// de makeTextContent(String), à passer au callback de registerToolStream() pour
+// les réponses volumineuses sur cartes à heap faible (ESP8266, ~6-7 Ko).
+// ⚠️ À N'UTILISER QUE dans le callback streaming : l'objet n'est valide que le
+// temps de l'appel (il référence le serveur web de la requête en cours).
+// ────────────────────────────────────────────────────────────────────────────
+class MCPJsonPrint : public Print {
+public:
+  explicit MCPJsonPrint(SERVER_MCP_WEBSERVER* srv) : _srv(srv) {}
+  size_t write(uint8_t c) override {
+    const char* esc = nullptr;
+    char uni[8];
+    switch ((char)c) {
+      case '"':  esc = "\\\""; break;
+      case '\\': esc = "\\\\"; break;
+      case '\n': esc = "\\n";  break;
+      case '\r': esc = "\\r";  break;
+      case '\t': esc = "\\t";  break;
+      default:
+        if (c < 0x20) { snprintf(uni, sizeof(uni), "\\u%04x", c); esc = uni; }
+        break;
+    }
+    if (esc) { for (const char* p = esc; *p; p++) _put(*p); }
+    else     { _put((char)c); }
+    return 1;
+  }
+  size_t write(const uint8_t* data, size_t n) override {
+    for (size_t i = 0; i < n; i++) write(data[i]);
+    return n;
+  }
+  void flush() override { _flush(); }
+private:
+  void _put(char c) {
+    if (_len >= sizeof(_buf)) _flush();
+    _buf[_len++] = c;
+  }
+  void _flush() { if (_len && _srv) { _srv->sendContent(_buf, _len); _len = 0; } }
   SERVER_MCP_WEBSERVER* _srv;
   char   _buf[256];
   size_t _len = 0;
@@ -130,6 +175,11 @@ struct MCPTool {
 
 using MCPToolCallback = std::function<std::vector<MCPContent>(const JsonObject& params)>;
 
+// v1.6.0 : callback de STREAMING — le handler écrit sa réponse texte via `out`
+// (un MCPJsonPrint) qui échappe le JSON et envoie par blocs. Aucun String
+// intermédiaire : la mémoire ne dépend plus de la taille du texte.
+using MCPStreamCallback = std::function<void(const JsonObject& params, Print& out)>;
+
 // v1.3.2 : représentation textuelle d'un id JSON-RPC (number | string) — logs.
 static inline String _mcpIdToStr(const JsonVariant& id) {
     if (id.isNull()) return String("");
@@ -167,6 +217,13 @@ public:
                       const String& description,
                       MCPToolCallback callback,
                       uint8_t poids = 1);
+    // v1.6.0 : variante STREAMING — le callback écrit directement dans un
+    // MCPJsonPrint (JSON échappé par blocs), sans construire de String. Pour
+    // les réponses volumineuses sur cartes à heap faible (ESP8266).
+    bool registerToolStream(const String& name,
+                            const String& description,
+                            MCPStreamCallback callback,
+                            uint8_t poids = 1);
     // Surcharge par NOM d'outil (v1.4.0) : 5 arguments obligatoires pour lever
     // toute ambiguïté avec la signature « dernier outil enregistré » ci-dessous.
     bool addToolParam(const String& toolName,
@@ -234,6 +291,7 @@ private:
     struct ToolEntry {
         MCPTool definition;
         MCPToolCallback callback;
+        MCPStreamCallback streamCallback;   // v1.6.0 : streaming (vide = chemin classique)
         uint8_t poids;   // v1.3.0 : canaux consommés par appel (léger=1 ... lourd=3)
     };
     std::vector<ToolEntry> _tools;
@@ -394,6 +452,32 @@ inline bool Server_MCP::registerTool(const String& name,
     }
     _tools.push_back(entry);
     _log("Outil enregistre: " + name + " (poids " + String(entry.poids) + ")");
+    return true;
+}
+
+inline bool Server_MCP::registerToolStream(const String& name,
+                                           const String& description,
+                                           MCPStreamCallback callback,
+                                           uint8_t poids) {
+    if (_tools.size() >= _maxTools) {
+        _logError("Nombre max d'outils atteint: " + String(_maxTools));
+        return false;
+    }
+    if (_findToolIndex(name) >= 0) {
+        _logError("Outil deja enregistre: " + name);
+        return false;
+    }
+    ToolEntry entry;
+    entry.definition.name = name;
+    entry.definition.description = description;
+    entry.streamCallback = callback;
+    entry.poids = (poids == 0) ? 1 : poids;
+    if (entry.poids > _flowMax) {
+        _logError("Attention: poids " + String(entry.poids) + " > max flux " +
+                  String(_flowMax) + " — outil jamais executable (setFlowControl()).");
+    }
+    _tools.push_back(entry);
+    _log("Outil enregistre (streaming): " + name + " (poids " + String(entry.poids) + ")");
     return true;
 }
 
@@ -909,6 +993,34 @@ inline void Server_MCP::_handleToolsCall(const JsonObject& params, const JsonVar
     }
 
     _log("Appel outil: " + toolName);
+
+    // v1.6.0 : chemin STREAMING — le handler écrit directement sa réponse (JSON
+    // échappé par blocs), aucun String intermédiaire (mémoire O(1)). Idéal pour
+    // les réponses volumineuses sur ESP8266 (heap ~6-7 Ko).
+    if (_tools[idx].streamCallback) {
+        // copie locale (v1.4.0) : le catalogue peut être modifié à chaud.
+        MCPStreamCallback streamCb = _tools[idx].streamCallback;
+        if (_suppressResponse) {
+            // notification JSON-RPC : on exécute pour les effets de bord, sans
+            // envoyer de réponse (le Print jette son contenu : _srv == null).
+            MCPJsonPrint discard(nullptr);
+            streamCb(arguments, discard);
+            return;
+        }
+        _server->setContentLength(CONTENT_LENGTH_UNKNOWN);
+        _server->send(200, "application/json");
+        _server->sendContent("{\"jsonrpc\":\"2.0\",\"id\":");
+        _server->sendContent(_mcpIdToStr(id));
+        _server->sendContent(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+        MCPJsonPrint out(_server);
+        streamCb(arguments, out);
+        out.flush();
+        _server->sendContent("\"}],\"isError\":false}}\n");
+        _server->sendContent("");
+        _log("Outil " + toolName + " execute avec succes (streaming)");
+        return;
+    }
+
     // v1.4.0 : copie locale du callback AVANT l'appel — le catalogue pouvant
     // être modifié À CHAUD (registerTool/unregisterTool depuis le callback),
     // une réallocation de _tools ne doit pas détruire le std::function en cours.
