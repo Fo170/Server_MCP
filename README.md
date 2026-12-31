@@ -4,7 +4,7 @@ Bibliothèque C++ pour **ESP8266 / ESP32** implémentant le **Model Context Prot
 
 > **Auteur** : Olivier Fournet  
 > **Licence** : GPL-3.0  
-> **Version** : 1.5.0  
+> **Version** : 1.6.0  
 > **Compatibilité** : ESP8266 (NodeMCU, Wemos D1, etc.) et ESP32 (DevKit, Wemos D1 Mini ESP32, etc.) sous PlatformIO / Arduino Framework
 
 ---
@@ -33,7 +33,7 @@ Depuis la v1.1.2, la bibliothèque intègre une série de correctifs d'évolutio
 
 ---
 
-## 🆕 Nouveautés (v1.1.2 → v1.5.0)
+## 🆕 Nouveautés (v1.1.2 → v1.6.0)
 
 Récapitulatif chronologique des évolutions — rôle et détail de chaque correctif dans le tableau [ci-dessus](#correctifs-majeurs-intégrés) et dans le [Changelog](#changelog).
 
@@ -270,6 +270,26 @@ mcp.registerTool("historique", "Historique complet (coûteux)", cb_historique, 3
 ```cpp
 std::vector<MCPContent> maFonction(const JsonObject& params);
 ```
+
+#### `registerToolStream(name, description, callback, poids)` — v1.6.0
+Variante **streaming** de `registerTool` : le callback écrit sa réponse **directement** dans un `Print&` (un `MCPJsonPrint` qui échappe le JSON et envoie par blocs de 256 o), sans construire de `String` intermédiaire. Le pic RAM est **indépendant de la taille de la réponse** — idéal pour les réponses volumineuses sur cartes à heap faible (ESP8266, ~6-7 Ko).
+
+```cpp
+mcp.registerToolStream("etat", "État global complet", cb_etat, 1);   // poids 1 (léger)
+```
+
+**Type du callback :**
+```cpp
+void cb_etat(const JsonObject& params, Print& out);
+// Exemple : réutiliser une surcharge Print& existante (zéro allocation)
+void cb_etat(const JsonObject& params, Print& out) {
+    Etat_Global(out);   // écrit tout l'état en flux, jamais de String ~2 Ko
+}
+```
+
+- ⚠️ Le `Print&` n'est **valide que pendant l'appel** : ne pas le stocker.
+- Les notifications JSON-RPC exécutent le callback avec un `Print` de rejet (pas de réponse).
+- Rétro-compatible : `registerTool` reste inchangé ; on peut mélanger les deux dans le même serveur.
 
 #### `addToolParam(toolName, name, description, type, required)` — v1.4.0
 Ajoute un paramètre à un outil **désigné par son nom** (5 arguments obligatoires).
@@ -513,6 +533,38 @@ void loop() {
     mcpServer.handleClient();    // Port 8081
 }
 ```
+
+### Exemple 4 : Streaming (zéro allocation) — v1.6.0
+
+Pour une réponse **volumineuse** (état complet, historique…), le callback peut écrire directement dans un `Print&` au lieu de construire une `String`. Sur ESP8266 (heap ~6-7 Ko), une `String` de 2 Ko peut suffire à échouer l'allocation : le streaming rend le pic **indépendant de la taille de la réponse**.
+
+```cpp
+// Surcharge Print& déjà disponible (zéro allocation) :
+void etatComplet(Print& out) {
+    out.print(F("Version: "));
+    out.println(version);
+    out.print(F("Uptime: "));
+    out.println(uptime);
+    out.print(F("RAM libre: "));
+    out.println(ESP.getFreeHeap());
+}
+
+// Callback streaming : reçoit le Print fourni par la lib.
+void cb_etat(const JsonObject& params, Print& out) {
+    (void)params;
+    etatComplet(out);   // écrit tout en flux — jamais de String ~2 Ko
+}
+
+void setup() {
+    // ...
+    // weight léger (1) : aucune lecture réseau, juste de l'écriture en flux.
+    mcp.registerToolStream("etat", "État global complet (streamé)", cb_etat, 1);
+    // ...
+}
+```
+
+- ⚠️ Le `Print&` n'est **valide que pendant l'appel** : ne pas le stocker dans une globale.
+- On peut **mélanger** `registerTool` (retour `String`) et `registerToolStream` (écriture en flux) dans le même serveur.
 
 ---
 

@@ -194,7 +194,7 @@ static inline String _mcpIdToStr(const JsonVariant& id) {
 class Server_MCP {
 public:
     Server_MCP(const String& serverName = "Server-MCP",
-               const String& serverVersion = "1.5.0",
+               const String& serverVersion = "1.6.0",
                uint16_t maxTools = 16,
                uint16_t maxResources = 8);
     ~Server_MCP();
